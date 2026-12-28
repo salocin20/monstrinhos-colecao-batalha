@@ -7307,5 +7307,762 @@ return d("div",{className:"flex min-h-0 flex-1 flex-col",children:[d("div",{clas
         }
       });
     </script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+    <script>
+/* ===== ORBIA — passar o progresso por QR Code (celular <-> PC) =====
+   O save é grande demais para um QR só, então ele viaja cifrado:
+   este aparelho comprime e cifra (AES-GCM, chave nova a cada vez),
+   guarda só o texto cifrado no mesmo servidor das batalhas contra
+   amigo (RPCs do lobby, sem SQL novo) e o QR leva apenas o código
+   curto da sala + a chave. O servidor nunca vê a chave nem o save
+   aberto. Quem recebe lê o QR com a câmera (ou digita o código de
+   reserva), confere a prévia e só troca no "Sim" — guardando antes
+   uma cópia do progresso atual para poder desfazer. O código
+   ORBIA1. antigo continua funcionando do mesmo jeito. */
+(function () {
+  "use strict";
+  var SAVE_KEY = "monstrinhos-publico-save-v1";
+  var BACKUP_KEY = "monstrinhos-publico-save-backup-qr";
+  var ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  var RELAY_URL = "https://ipjgyzmxmcrgetfrrpxn.supabase.co";
+  var RELAY_KEY = "sb_publishable_su1rJPfaKKXfa2rd-fFl1A_9icr4SG7";
+  var VALIDADE_MS = 30 * 60 * 1000;
+
+  /* ---------- utilidades ---------- */
+  function b64url(bytes) {
+    var bin = "";
+    bytes.forEach(function (b) { bin += String.fromCharCode(b); });
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  function unb64url(text) {
+    var s = text.replace(/-/g, "+").replace(/_/g, "/");
+    s += "=".repeat((4 - (s.length % 4)) % 4);
+    var bin = atob(s), out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function randomCode() {
+    var buf = new Uint8Array(6);
+    crypto.getRandomValues(buf);
+    return Array.from(buf).map(function (b) { return ALPHABET[b % ALPHABET.length]; }).join("");
+  }
+  function randomToken() {
+    var buf = new Uint8Array(24);
+    crypto.getRandomValues(buf);
+    return b64url(buf);
+  }
+  function agrupar(texto) {
+    return texto.replace(/(.{4})/g, "$1 ").replace(/ $/, "");
+  }
+  function el(tag, estilo, texto) {
+    var e = document.createElement(tag);
+    if (estilo) e.setAttribute("style", estilo);
+    if (texto != null) e.textContent = texto;
+    return e;
+  }
+  var CSS = {
+    fundo: "position:fixed;inset:0;z-index:9999;background:rgba(20,40,35,.72);display:flex;align-items:center;justify-content:center;padding:14px;overflow-y:auto",
+    caixa: "background:#fff8e6;border-radius:28px;max-width:430px;width:100%;padding:20px 18px calc(18px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));box-shadow:0 24px 60px rgba(0,0,0,.35);color:#17352e;font-family:inherit;text-align:center;max-height:94dvh;overflow-y:auto",
+    titulo: "font-size:22px;font-weight:900;margin:0 0 6px",
+    texto: "font-weight:700;color:#3d6b5c;margin:6px 0;line-height:1.45",
+    btn: "display:block;width:100%;border:0;border-radius:24px;padding:16px;font-size:18px;font-weight:900;color:#fff;cursor:pointer;margin-top:10px;font-family:inherit;",
+    btnVerde: "background:#0e7c66",
+    btnRoxo: "background:#6b3df2",
+    btnClaro: "background:#fff;color:#17352e;box-shadow:inset 0 0 0 2px #d8e6d2",
+    btnVermelho: "background:#ff6b5e",
+    erro: "background:#ffe3e0;color:#8c2b21;border-radius:16px;padding:10px 12px;font-weight:900;margin-top:10px;line-height:1.4",
+    ok: "background:#dcf7c9;color:#1d5c2e;border-radius:16px;padding:10px 12px;font-weight:900;margin-top:10px;line-height:1.4",
+    resumo: "background:#fff;border-radius:18px;padding:12px;font-weight:900;line-height:1.55;box-shadow:0 2px 10px rgba(23,53,46,.08);margin-top:10px;white-space:pre-line",
+    campo: "width:100%;box-sizing:border-box;border:2px solid #d8e6d2;border-radius:16px;padding:13px;font-size:17px;font-weight:800;text-align:center;color:#17352e;background:#fff;font-family:ui-monospace,monospace;",
+  };
+
+  /* ---------- relay (mesmas RPCs do lobby da batalha) ---------- */
+  function rpc(nome, corpo, jaTentou) {
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 25000) : null;
+    return fetch(RELAY_URL + "/rest/v1/rpc/" + nome, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: RELAY_KEY,
+        Authorization: "Bearer " + RELAY_KEY,
+      },
+      body: JSON.stringify(corpo),
+      signal: ctrl ? ctrl.signal : undefined,
+    }).then(function (r) {
+      return r.text().then(function (t) {
+        var dados = null;
+        try { dados = JSON.parse(t); } catch (e) {}
+        if (!r.ok) throw new Error("servidor");
+        return dados;
+      });
+    }).catch(function (err) {
+      if (!jaTentou && (nome === "monstrinhos_ler_lobby" || nome === "monstrinhos_criar_lobby")) {
+        return rpc(nome, corpo, true);
+      }
+      throw err;
+    }).finally(function () { if (timer) clearTimeout(timer); });
+  }
+  function estadoSala(payload) {
+    return {
+      hostName: "QR", guestName: null, mode: "qr", status: "waiting",
+      hostTeam: "[]", guestTeam: null, state: JSON.stringify(payload),
+      commitments: { host: null, guest: null },
+      reveals: { host: null, guest: null },
+      rematchChoices: { host: null, guest: null },
+      trade: null, left: null,
+    };
+  }
+  function limparSala(codigo, token) {
+    return rpc("monstrinhos_ler_lobby", { p_code: codigo, p_token: token }).then(function (res) {
+      if (!res || !res.ok || !res.state) return;
+      var limpo = Object.assign({}, res.state, {
+        state: JSON.stringify({ qr: 1, done: true }),
+        status: "closed", left: res.role || "guest",
+      });
+      return rpc("monstrinhos_atualizar_lobby", {
+        p_code: codigo, p_token: token, p_state: limpo, p_version: res.version,
+      });
+    }).catch(function () {});
+  }
+
+  /* ---------- comprimir + cifrar no aparelho ---------- */
+  function comprimir(bytes) {
+    if (typeof CompressionStream === "undefined") return Promise.resolve({ gz: 0, dados: bytes });
+    var stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip"));
+    return new Response(stream).arrayBuffer().then(function (buf) {
+      return { gz: 1, dados: new Uint8Array(buf) };
+    }).catch(function () { return { gz: 0, dados: bytes }; });
+  }
+  function descomprimir(gz, bytes) {
+    if (!gz || typeof DecompressionStream === "undefined") return Promise.resolve(bytes);
+    var stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return new Response(stream).arrayBuffer().then(function (buf) { return new Uint8Array(buf); });
+  }
+  function cifrar(texto) {
+    var chaveBruta = new Uint8Array(16); /* AES-128: chave curta p/ QR e reserva */
+    crypto.getRandomValues(chaveBruta);
+    var iv = new Uint8Array(12);
+    crypto.getRandomValues(iv);
+    return comprimir(new TextEncoder().encode(texto)).then(function (comp) {
+      return crypto.subtle.importKey("raw", chaveBruta, "AES-GCM", false, ["encrypt"])
+        .then(function (chave) {
+          return crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, chave, comp.dados);
+        }).then(function (ct) {
+          return {
+            chave: b64url(chaveBruta),
+            payload: { qr: 1, gz: comp.gz, iv: b64url(iv), ct: b64url(new Uint8Array(ct)), at: Date.now() },
+          };
+        });
+    });
+  }
+  function decifrar(payload, chaveTexto) {
+    var chaveBruta = unb64url(chaveTexto);
+    return crypto.subtle.importKey("raw", chaveBruta, "AES-GCM", false, ["decrypt"])
+      .then(function (chave) {
+        return crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: unb64url(payload.iv) }, chave, unb64url(payload.ct));
+      }).then(function (buf) {
+        return descomprimir(payload.gz, new Uint8Array(buf));
+      }).then(function (bytes) {
+        return new TextDecoder().decode(bytes);
+      });
+  }
+
+  /* ---------- o progresso em si ---------- */
+  function saveAtual() {
+    try {
+      var raw = localStorage.getItem(SAVE_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) { return null; }
+  }
+  function codigoOrbiaDoSave() {
+    var save = saveAtual();
+    if (!save) return null;
+    /* Reusa o exportador do jogo (ORBIA1.) para levar as duas regiões. */
+    if (typeof window.Yg === "function" && typeof window.bd === "function") {
+      var normalizado = window.bd(save);
+      if (normalizado) return window.Yg(normalizado);
+    }
+    return null;
+  }
+  function estadoDoCodigo(codigo) {
+    if (typeof window.Vg === "function") return window.Vg(codigo);
+    return null;
+  }
+  function resumo(estado) {
+    if (!estado) return "";
+    var linhas = [
+      (estado.region === "lumia" ? "🌙 Região de Lúmia" : "🟣 Região de Orbia") +
+        (estado.playerName ? " · " + estado.playerName : ""),
+      "🐸 Time: " + (estado.team || []).length +
+        " · 📦 Caixa: " + (estado.box || []).length +
+        " · 🪙 " + (estado.coins || 0) + " moedas",
+      "🏅 " + (estado.badges || []).length + "/6 insígnias" +
+        (estado.leagueChampion ? " · 👑 Campeão da Liga" : ""),
+    ];
+    if (estado.otherRegionSave) linhas.push("+ a outra região guardada junto 🌍");
+    return linhas.join("\n");
+  }
+  function aplicarEstado(estado) {
+    var atual = null;
+    try { atual = localStorage.getItem(SAVE_KEY); } catch (e) {}
+    if (atual) {
+      try {
+        localStorage.setItem(BACKUP_KEY, JSON.stringify({ at: Date.now(), save: atual }));
+      } catch (e) {}
+    }
+    localStorage.setItem(SAVE_KEY, JSON.stringify(estado));
+  }
+  function backupGuardado() {
+    try {
+      var raw = localStorage.getItem(BACKUP_KEY);
+      var dados = raw ? JSON.parse(raw) : null;
+      return dados && dados.save ? dados : null;
+    } catch (e) { return null; }
+  }
+
+  /* ---------- janela ---------- */
+  var janelaAberta = null;
+  function fecharJanela() {
+    if (janelaAberta) {
+      if (janelaAberta.aoFechar) janelaAberta.aoFechar();
+      janelaAberta.fundo.remove();
+      janelaAberta = null;
+    }
+  }
+  function abrirJanela(titulo) {
+    fecharJanela();
+    var fundo = el("div", CSS.fundo);
+    fundo.setAttribute("role", "dialog");
+    fundo.setAttribute("aria-label", titulo);
+    var caixa = el("div", CSS.caixa);
+    caixa.appendChild(el("h2", CSS.titulo, titulo));
+    var corpo = el("div");
+    caixa.appendChild(corpo);
+    var btnFechar = el("button", CSS.btn + CSS.btnClaro, "Fechar");
+    btnFechar.type = "button";
+    btnFechar.addEventListener("click", fecharJanela);
+    caixa.appendChild(btnFechar);
+    fundo.appendChild(caixa);
+    fundo.addEventListener("click", function (ev) { if (ev.target === fundo) fecharJanela(); });
+    document.body.appendChild(fundo);
+    janelaAberta = { fundo: fundo, corpo: corpo, aoFechar: null };
+    return corpo;
+  }
+  function mostrarErro(corpo, mensagem) {
+    var antigo = corpo.querySelector("[data-qr-erro]");
+    if (antigo) antigo.remove();
+    var caixaErro = el("p", CSS.erro, mensagem);
+    caixaErro.setAttribute("data-qr-erro", "1");
+    caixaErro.setAttribute("role", "alert");
+    corpo.appendChild(caixaErro);
+  }
+
+  /* ---------- PASSAR: mostra o QR ---------- */
+  function passarPorQr() {
+    var corpo = abrirJanela("📷 Passar por QR Code");
+    var save = saveAtual();
+    if (!save || !save.started) {
+      corpo.appendChild(el("p", CSS.texto,
+        "Este aparelho ainda não tem um progresso começado para passar. 🙂"));
+      return;
+    }
+    var status = el("p", CSS.texto, "Preparando seu QR Code… ⏳");
+    corpo.appendChild(status);
+
+    var codigo = codigoOrbiaDoSave();
+    if (!codigo) {
+      status.remove();
+      mostrarErro(corpo, "Não consegui preparar o progresso deste aparelho. Use o código ORBIA1. aqui embaixo. 🙏");
+      return;
+    }
+    cifrar(JSON.stringify({ v: 1, orbia: codigo })).then(function (cifrado) {
+      function criarSala(payload) {
+        var tentativas = 0;
+        function tentar() {
+          tentativas++;
+          var sala = randomCode();
+          var token = randomToken();
+          return rpc("monstrinhos_criar_lobby", {
+            p_code: sala, p_token: token, p_state: estadoSala(payload),
+          }).then(function (res) {
+            if (res && res.ok) return { sala: sala, token: token };
+            if (res && res.error === "codigo_em_uso" && tentativas < 8) return tentar();
+            throw new Error("relay");
+          });
+        }
+        return tentar();
+      }
+      /* Save grande: o cifrado é fatiado em salas de ~12 mil letras,
+         bem abaixo do limite do relay; a sala do QR guarda só a lista. */
+      var FATIA = 12000;
+      var ct = cifrado.payload.ct;
+      var preparo;
+      if (ct.length <= FATIA) {
+        preparo = Promise.resolve(cifrado.payload);
+      } else {
+        var fatias = [];
+        for (var i = 0; i < ct.length; i += FATIA) fatias.push(ct.slice(i, i + FATIA));
+        status.textContent = "Progresso grande: preparando em " + fatias.length + " partes… ⏳";
+        preparo = fatias.reduce(function (cadeia, fatia, indice) {
+          return cadeia.then(function (salas) {
+            status.textContent = "Progresso grande: parte " + (indice + 1) +
+              " de " + fatias.length + "… ⏳";
+            return criarSala({ qr: 1, part: indice, ct: fatia }).then(function (sala) {
+              salas.push(sala);
+              return salas;
+            });
+          });
+        }, Promise.resolve([])).then(function (salas) {
+          return {
+            qr: 1, gz: cifrado.payload.gz, iv: cifrado.payload.iv,
+            at: cifrado.payload.at, ct: "",
+            parts: salas.map(function (sala) { return sala.sala; }),
+          };
+        });
+      }
+      return preparo.then(function (payloadPrincipal) {
+        return criarSala(payloadPrincipal);
+      }).then(function (criado) {
+        var reserva = criado.sala + cifrado.chave;
+        var textoQr = "ORBIAQR1:" + criado.sala + ":" + cifrado.chave;
+        status.textContent =
+          "No outro aparelho, abra o jogo, toque em “Receber por QR Code” e aponte a câmera para cá. 📱➡️💻";
+        var moldura = el("div",
+          "background:#fff;border-radius:22px;padding:16px;margin:12px auto 4px;width:fit-content;max-width:100%;box-shadow:0 4px 18px rgba(23,53,46,.12)");
+        var desenho = el("div");
+        desenho.setAttribute("aria-label", "QR Code para passar o progresso");
+        moldura.appendChild(desenho);
+        corpo.insertBefore(moldura, status.nextSibling);
+        if (typeof window.QRCode === "function") {
+          new window.QRCode(desenho, {
+            text: textoQr, width: 248, height: 248,
+            correctLevel: window.QRCode.CorrectLevel.M,
+          });
+          var img = desenho.querySelector("img, canvas, table");
+          if (img) img.setAttribute("style", "display:block;max-width:100%;height:auto;margin:0 auto");
+        } else {
+          desenho.appendChild(el("p", CSS.texto,
+            "O desenho do QR não carregou — use o código de reserva aqui embaixo. 🙏"));
+        }
+        corpo.appendChild(el("p", CSS.texto,
+          "Sem câmera? Digite este código de reserva no outro aparelho (vale por 30 minutos):"));
+        var campoReserva = el("p",
+          "background:#fff;border-radius:16px;padding:12px 8px;font-family:ui-monospace,monospace;" +
+          "font-size:19px;font-weight:900;letter-spacing:1px;word-break:break-all;margin:6px 0",
+          agrupar(reserva));
+        corpo.appendChild(campoReserva);
+        var btnCopiar = el("button", CSS.btn + CSS.btnVerde, "📋 Copiar código de reserva");
+        btnCopiar.type = "button";
+        btnCopiar.addEventListener("click", function () {
+          var feito = function () { btnCopiar.textContent = "✓ Copiado!"; };
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(agrupar(reserva)).then(feito).catch(function () {});
+          }
+        });
+        corpo.appendChild(btnCopiar);
+        var aviso = el("p", CSS.texto, "Esperando o outro aparelho ler… 👀");
+        corpo.appendChild(aviso);
+        corpo.appendChild(el("p", CSS.texto,
+          "Seu progresso vai cifrado: só quem lê este QR consegue abrir. Passar não apaga nada daqui. 💚"));
+
+        var recebido = false;
+        var relogio = setInterval(function () {
+          rpc("monstrinhos_ler_lobby", { p_code: criado.sala, p_token: criado.token })
+            .then(function (res) {
+              if (!res || !res.ok || !res.state) return;
+              var payload = null;
+              try { payload = JSON.parse(res.state.state); } catch (e) {}
+              if (payload && payload.done && !recebido) {
+                recebido = true;
+                clearInterval(relogio);
+                aviso.setAttribute("style", CSS.ok);
+                aviso.textContent = "✅ O outro aparelho recebeu! Pode fechar aqui e conferir lá. 🎉";
+              }
+            }).catch(function () {});
+        }, 3000);
+        if (janelaAberta) {
+          janelaAberta.aoFechar = function () {
+            clearInterval(relogio);
+            if (!recebido) limparSala(criado.sala, criado.token);
+          };
+        }
+      });
+    }).catch(function () {
+      status.remove();
+      mostrarErro(corpo,
+        "Não consegui falar com o servidor para montar o QR. Confira a internet e tente de novo — " +
+        "ou use o código ORBIA1. aqui embaixo. 📶");
+    });
+  }
+
+  /* ---------- RECEBER: câmera / foto / código de reserva ---------- */
+  function interpretarLeitura(texto) {
+    if (!texto) return null;
+    var limpo = String(texto).trim();
+    var m = limpo.match(/ORBIAQR1:([A-Z0-9]{6}):([A-Za-z0-9_-]{16,})/i);
+    if (m) return { sala: m[1].toUpperCase(), chave: m[2] };
+    var compacto = limpo.toUpperCase().replace(/[^A-Z0-9_-]/g, "");
+    if (compacto.length >= 22) {
+      /* código de reserva: 6 da sala + chave (maiúsculas/minúsculas importam) */
+      var semTracos = limpo.replace(/\s/g, "");
+      return { sala: semTracos.slice(0, 6).toUpperCase(), chave: semTracos.slice(6) };
+    }
+    return null;
+  }
+
+  function receberPorQr() {
+    var corpo = abrirJanela("📷 Receber por QR Code");
+    corpo.appendChild(el("p", CSS.texto,
+      "No aparelho que tem o progresso, toque em “Passar por QR Code”. " +
+      "Aqui, aponte a câmera para o QR que aparecer lá. 📱"));
+    var areaCamera = el("div");
+    corpo.appendChild(areaCamera);
+    var btnCamera = el("button", CSS.btn + CSS.btnRoxo, "📷 Abrir a câmera e ler o QR");
+    btnCamera.type = "button";
+    corpo.appendChild(btnCamera);
+
+    var rotuloFoto = el("label", CSS.btn + CSS.btnClaro + ";box-sizing:border-box",
+      "🖼️ Ler de uma foto do QR");
+    var inputFoto = document.createElement("input");
+    inputFoto.type = "file";
+    inputFoto.accept = "image/*";
+    inputFoto.setAttribute("style", "display:none");
+    rotuloFoto.appendChild(inputFoto);
+    corpo.appendChild(rotuloFoto);
+
+    corpo.appendChild(el("p", CSS.texto, "Ou digite o código de reserva que aparece no outro aparelho:"));
+    var campo = document.createElement("input");
+    campo.setAttribute("style", CSS.campo);
+    campo.placeholder = "XXXX XXXX XXXX …";
+    campo.setAttribute("aria-label", "Código de reserva do QR");
+    campo.autocomplete = "off";
+    campo.autocapitalize = "off"; campo.spellcheck = false;
+    corpo.appendChild(campo);
+    var btnCodigo = el("button", CSS.btn + CSS.btnVerde, "🔍 Buscar progresso");
+    btnCodigo.type = "button";
+    corpo.appendChild(btnCodigo);
+
+    var stream = null, lendo = false;
+    function pararCamera() {
+      lendo = false;
+      if (stream) {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        stream = null;
+      }
+      areaCamera.innerHTML = "";
+    }
+    if (janelaAberta) janelaAberta.aoFechar = pararCamera;
+
+    function achou(texto) {
+      var dados = interpretarLeitura(texto);
+      if (!dados) {
+        mostrarErro(corpo, "Esse QR não é do ORBIA. Aponte para o QR da tela “Passar por QR Code”. 🙂");
+        return;
+      }
+      pararCamera();
+      buscarProgresso(corpo, dados);
+    }
+
+    btnCamera.addEventListener("click", function () {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        mostrarErro(corpo, "Este navegador não liberou a câmera aqui. Use a foto do QR ou o código de reserva. 🙏");
+        return;
+      }
+      btnCamera.disabled = true;
+      btnCamera.textContent = "Abrindo a câmera… ⏳";
+      navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "environment" }, audio: false,
+      }).then(function (s) {
+        stream = s;
+        var video = document.createElement("video");
+        video.setAttribute("playsinline", "");
+        video.muted = true;
+        video.srcObject = s;
+        video.setAttribute("style",
+          "width:100%;border-radius:20px;margin-top:10px;background:#17352e;aspect-ratio:1;object-fit:cover");
+        areaCamera.appendChild(video);
+        areaCamera.appendChild(el("p", CSS.texto, "Aponte para o QR Code do outro aparelho… 🎯"));
+        return video.play().then(function () {
+          lendo = true;
+          btnCamera.textContent = "📷 Câmera aberta — procurando o QR…";
+          var canvas = document.createElement("canvas");
+          var detector = null;
+          if (typeof window.BarcodeDetector === "function") {
+            try { detector = new window.BarcodeDetector({ formats: ["qr_code"] }); } catch (e) {}
+          }
+          (function quadro() {
+            if (!lendo) return;
+            var pronto = function (texto) {
+              if (texto) { achou(texto); return; }
+              setTimeout(quadro, 220);
+            };
+            if (detector) {
+              detector.detect(video).then(function (codigos) {
+                pronto(codigos && codigos[0] ? codigos[0].rawValue : null);
+              }).catch(function () { detector = null; setTimeout(quadro, 220); });
+            } else if (typeof window.jsQR === "function" && video.videoWidth) {
+              canvas.width = video.videoWidth;
+              canvas.height = video.videoHeight;
+              var ctx = canvas.getContext("2d", { willReadFrequently: true });
+              ctx.drawImage(video, 0, 0);
+              var img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+              var achado = window.jsQR(img.data, img.width, img.height);
+              pronto(achado ? achado.data : null);
+            } else {
+              setTimeout(quadro, 400);
+            }
+          })();
+        });
+      }).catch(function () {
+        btnCamera.disabled = false;
+        btnCamera.textContent = "📷 Abrir a câmera e ler o QR";
+        mostrarErro(corpo,
+          "Não consegui abrir a câmera (permissão negada?). Use a foto do QR ou digite o código de reserva. 🙏");
+      });
+    });
+
+    inputFoto.addEventListener("change", function () {
+      var arquivo = inputFoto.files && inputFoto.files[0];
+      if (!arquivo) return;
+      var url = URL.createObjectURL(arquivo);
+      var img = new Image();
+      img.onload = function () {
+        URL.revokeObjectURL(url);
+        var canvas = document.createElement("canvas");
+        var escala = Math.min(1, 1600 / Math.max(img.width, img.height));
+        canvas.width = Math.round(img.width * escala);
+        canvas.height = Math.round(img.height * escala);
+        var ctx = canvas.getContext("2d", { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        var texto = null;
+        if (typeof window.jsQR === "function") {
+          var dadosImg = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          var achado = window.jsQR(dadosImg.data, dadosImg.width, dadosImg.height);
+          texto = achado ? achado.data : null;
+        }
+        if (texto) achou(texto);
+        else mostrarErro(corpo, "Não achei um QR nessa foto. Tente uma foto mais de perto e sem reflexo. 📸");
+      };
+      img.onerror = function () {
+        URL.revokeObjectURL(url);
+        mostrarErro(corpo, "Não consegui abrir essa foto. Tente outra ou digite o código de reserva. 🙏");
+      };
+      img.src = url;
+    });
+
+    btnCodigo.addEventListener("click", function () {
+      if (!campo.value.trim()) return;
+      achou(campo.value);
+    });
+  }
+
+  function buscarProgresso(corpo, dados) {
+    corpo.innerHTML = "";
+    corpo.appendChild(el("p", CSS.texto, "Buscando o progresso… ⏳"));
+    var token = randomToken();
+    rpc("monstrinhos_entrar_lobby", { p_code: dados.sala, p_token: token })
+      .then(function (res) {
+        if (!res || !res.ok) throw new Error("nao-encontrado");
+        return rpc("monstrinhos_ler_lobby", { p_code: dados.sala, p_token: token });
+      })
+      .then(function (res) {
+        if (!res || !res.ok || !res.state) throw new Error("nao-encontrado");
+        var payload = null;
+        try { payload = JSON.parse(res.state.state); } catch (e) {}
+        if (!payload || (!payload.ct && !(payload.parts && payload.parts.length))) {
+          throw new Error("ja-usado");
+        }
+        if (payload.at && Date.now() - payload.at > VALIDADE_MS) {
+          limparSala(dados.sala, token);
+          throw new Error("expirou");
+        }
+        var juntar = payload.ct
+          ? Promise.resolve(payload)
+          : payload.parts.reduce(function (cadeia, salaParte) {
+              return cadeia.then(function (partes) {
+              var tokenParte = randomToken();
+              return rpc("monstrinhos_entrar_lobby", { p_code: salaParte, p_token: tokenParte })
+                .then(function (resParte) {
+                  if (!resParte || !resParte.ok) throw new Error("ja-usado");
+                  return rpc("monstrinhos_ler_lobby", { p_code: salaParte, p_token: tokenParte });
+                })
+                .then(function (resParte) {
+                  var parte = null;
+                  try { parte = JSON.parse(resParte.state.state); } catch (e) {}
+                  if (!parte || typeof parte.ct !== "string") throw new Error("ja-usado");
+                  limparSala(salaParte, tokenParte);
+                  partes.push(parte);
+                  return partes;
+                });
+              });
+            }, Promise.resolve([])).then(function (partes) {
+              partes.sort(function (a, b) { return a.part - b.part; });
+              return Object.assign({}, payload, {
+                ct: partes.map(function (parte) { return parte.ct; }).join(""),
+              });
+            });
+        return juntar.then(function (payloadCompleto) {
+          return decifrar(payloadCompleto, dados.chave);
+        }).then(function (texto) {
+          var pacote = JSON.parse(texto);
+          var estado = pacote && pacote.orbia ? estadoDoCodigo(pacote.orbia) : null;
+          if (!estado || (!estado.started && !estado.otherRegionSave)) {
+            throw new Error("invalido");
+          }
+          /* Uso único: apaga o cifrado do servidor assim que abriu aqui. */
+          limparSala(dados.sala, token);
+          mostrarPrevia(corpo, estado);
+        });
+      })
+      .catch(function (err) {
+        corpo.innerHTML = "";
+        var mensagens = {
+          "nao-encontrado": "Não achei esse QR/código. Confira se o outro aparelho ainda está com a tela do QR aberta e tente de novo. 🔍",
+          "ja-usado": "Esse QR já foi usado ou foi fechado no outro aparelho. Gere um QR novo lá. 🙂",
+          "expirou": "Esse QR passou dos 30 minutos e expirou. Gere um novo no outro aparelho. ⏰",
+          "invalido": "O progresso que veio não é válido — nada foi apagado daqui. Gere um QR novo e tente outra vez. 🙏",
+        };
+        mostrarErro(corpo, mensagens[err && err.message] ||
+          "Não consegui buscar o progresso (internet?). Nada foi apagado daqui. Tente de novo. 📶");
+        var btnTentar = el("button", CSS.btn + CSS.btnRoxo, "📷 Tentar de novo");
+        btnTentar.type = "button";
+        btnTentar.addEventListener("click", receberPorQr);
+        corpo.appendChild(btnTentar);
+      });
+  }
+
+  function mostrarPrevia(corpo, estado) {
+    corpo.innerHTML = "";
+    corpo.appendChild(el("p", CSS.texto, "Chegou este progresso do outro aparelho:"));
+    corpo.appendChild(el("div", CSS.resumo, resumo(estado)));
+    var atual = saveAtual();
+    corpo.appendChild(el("p", CSS.texto, atual && atual.started
+      ? "⚠️ Trocar substitui o progresso deste aparelho (" +
+        (atual.team || []).length + " no time, " + (atual.badges || []).length +
+        "/6 insígnias). Guardo uma cópia dele para você poder desfazer."
+      : "Este aparelho ainda não tem progresso, então é só receber. 🎉"));
+    var linha = el("div", "display:grid;grid-template-columns:1fr 1fr;gap:10px");
+    var btnNao = el("button", CSS.btn + CSS.btnClaro, "Não");
+    btnNao.type = "button";
+    btnNao.addEventListener("click", function () {
+      corpo.innerHTML = "";
+      corpo.appendChild(el("p", CSS.ok,
+        "Tudo bem — nada foi trocado. Para tentar de novo, gere um QR novo no outro aparelho. 🙂"));
+    });
+    var btnSim = el("button", CSS.btn + CSS.btnVermelho, "Sim, receber! 🎉");
+    btnSim.type = "button";
+    btnSim.addEventListener("click", function () {
+      btnSim.disabled = true;
+      btnSim.textContent = "Recebendo… ⏳";
+      try {
+        aplicarEstado(estado);
+      } catch (e) {
+        mostrarErro(corpo, "Não consegui gravar o progresso neste aparelho. Nada foi trocado. 🙏");
+        btnSim.disabled = false;
+        btnSim.textContent = "Sim, receber! 🎉";
+        return;
+      }
+      corpo.innerHTML = "";
+      corpo.appendChild(el("p", CSS.ok,
+        "🎉 Progresso recebido! O jogo vai reabrir já com ele. " +
+        "Se arrependeu, volte aqui em “Importar / exportar” e toque em “Desfazer”."));
+      setTimeout(function () { window.location.reload(); }, 1400);
+    });
+    linha.appendChild(btnNao);
+    linha.appendChild(btnSim);
+    corpo.appendChild(linha);
+  }
+
+  /* ---------- desfazer (volta a cópia guardada) ---------- */
+  function desfazer() {
+    var corpo = abrirJanela("↩️ Desfazer a troca");
+    var backup = backupGuardado();
+    if (!backup) {
+      corpo.appendChild(el("p", CSS.texto, "Não há cópia guardada para desfazer neste aparelho. 🙂"));
+      return;
+    }
+    var estadoBackup = null;
+    try { estadoBackup = JSON.parse(backup.save); } catch (e) {}
+    var quando = backup.at ? new Date(backup.at).toLocaleString("pt-BR") : "";
+    corpo.appendChild(el("p", CSS.texto,
+      "A cópia guardada" + (quando ? " (de " + quando + ")" : "") + " é esta:"));
+    corpo.appendChild(el("div", CSS.resumo, resumo(estadoBackup) || "Progresso guardado"));
+    corpo.appendChild(el("p", CSS.texto,
+      "Voltar para ela substitui o progresso atual — e o atual vira a nova cópia guardada, " +
+      "então dá para desfazer o desfazer também. 🔁"));
+    var linha = el("div", "display:grid;grid-template-columns:1fr 1fr;gap:10px");
+    var btnNao = el("button", CSS.btn + CSS.btnClaro, "Não");
+    btnNao.type = "button";
+    btnNao.addEventListener("click", fecharJanela);
+    var btnSim = el("button", CSS.btn + CSS.btnVermelho, "Sim, voltar! ↩️");
+    btnSim.type = "button";
+    btnSim.addEventListener("click", function () {
+      if (estadoBackup) aplicarEstado(estadoBackup);
+      corpo.innerHTML = "";
+      corpo.appendChild(el("p", CSS.ok, "↩️ Pronto! O jogo vai reabrir com o progresso de antes."));
+      setTimeout(function () { window.location.reload(); }, 1200);
+    });
+    linha.appendChild(btnNao);
+    linha.appendChild(btnSim);
+    corpo.appendChild(linha);
+  }
+
+  /* ---------- botões dentro da tela Importar / exportar ---------- */
+  function montarPainel(modal) {
+    if (!modal || modal.querySelector("[data-orbia-qr-painel]")) return;
+    var painel = el("div",
+      "background:linear-gradient(135deg,#6b3df2,#0e7c66);border-radius:24px;padding:14px;color:#fff");
+    painel.setAttribute("data-orbia-qr-painel", "1");
+    painel.appendChild(el("p", "font-weight:900;font-size:18px;margin:0",
+      "📷 Passar por QR Code (mais fácil!)"));
+    painel.appendChild(el("p", "font-weight:700;opacity:.92;margin:4px 0 0;line-height:1.4",
+      "Sem copiar código gigante: um aparelho mostra o QR, o outro lê com a câmera."));
+    var linha = el("div", "display:grid;grid-template-columns:1fr 1fr;gap:10px");
+    var btnPassar = el("button", CSS.btn + "background:#fff;color:#17352e", "📤 Passar");
+    btnPassar.type = "button";
+    btnPassar.addEventListener("click", passarPorQr);
+    var btnReceber = el("button", CSS.btn + "background:#ffd93c;color:#17352e", "📥 Receber");
+    btnReceber.type = "button";
+    btnReceber.addEventListener("click", receberPorQr);
+    linha.appendChild(btnPassar);
+    linha.appendChild(btnReceber);
+    painel.appendChild(linha);
+    if (backupGuardado()) {
+      var btnDesfazer = el("button",
+        CSS.btn + "background:rgba(255,255,255,.18);color:#fff;box-shadow:inset 0 0 0 2px rgba(255,255,255,.55)",
+        "↩️ Desfazer a última troca");
+      btnDesfazer.type = "button";
+      btnDesfazer.addEventListener("click", desfazer);
+      painel.appendChild(btnDesfazer);
+    }
+    modal.insertBefore(painel, modal.firstChild);
+  }
+  function procurarModal() {
+    var campo = document.querySelector(
+      'textarea[aria-label="Código de transferência do seu progresso"]');
+    if (campo) {
+      var modal = campo.parentElement;
+      while (modal && modal.children.length < 3) modal = modal.parentElement;
+      montarPainel(modal || campo.parentElement);
+    }
+  }
+  var observador = new MutationObserver(function () { procurarModal(); });
+  observador.observe(document.documentElement, { childList: true, subtree: true });
+  procurarModal();
+
+  /* Para teste no console / conferência automática. */
+  window.__orbiaQr = {
+    passar: passarPorQr,
+    receber: receberPorQr,
+    desfazer: desfazer,
+    interpretar: interpretarLeitura,
+    cifrar: cifrar,
+    decifrar: decifrar,
+  };
+})();
+    </script>
   </body>
 </html>
